@@ -420,7 +420,10 @@ pub async fn run(
     let saved = load_credentials(&cfg);
     match &saved {
         Some((ssid, pass)) => {
-            esp_println::println!("Stored credentials: SSID=`{ssid}` PASSWORD=`{pass}`")
+            esp_println::println!(
+                "Stored credentials: SSID=`{ssid}` (password: {} bytes)",
+                pass.len()
+            )
         }
         None => esp_println::println!("No stored credentials yet."),
     }
@@ -894,7 +897,10 @@ async fn http_worker(stack: Stack<'static>, wifi_list: &'static SharedWifiList, 
             // rather than parsing a truncated password.
             let body = (pos >= body_end).then(|| &buf[body_start..body_end]);
             if let Some((ssid, password)) = body.and_then(parse_form) {
-                esp_println::println!("Received SSID=`{ssid}` PASSWORD=`{password}`");
+                esp_println::println!(
+                    "Received SSID=`{ssid}` (password: {} bytes)",
+                    password.len()
+                );
                 store_credentials(&cfg, ssid.as_str(), password.as_str());
 
                 let req = ConnectReq {
