@@ -444,10 +444,15 @@ pub async fn run(
             seed,
         );
         spawner.spawn(net_task(runner).expect("spawn net_task"));
-        // Keep the controller alive for the rest of the program: dropping a
-        // `WifiController` calls `wifi_deinit()`, which would shut the radio
-        // down right after this function returns.
-        let _controller = mk_static!(WifiController<'static>, controller);
+        // The controller lives on in `sta_watch_task`, which keeps the station
+        // connected (dropping a `WifiController` calls `wifi_deinit()`, which
+        // would shut the radio down right after this function returns).
+        let controller = mk_static!(WifiController<'static>, controller);
+        let ssid = saved.as_ref().unwrap().0.clone();
+        spawner.spawn(
+            sta_watch_task(controller, ssid, cfg.connect_timeout_secs)
+                .expect("spawn sta_watch_task"),
+        );
         esp_println::println!("Device is now on target WiFi (no AP). Provisioning done.");
         set_state(ConnectionState::Connected {
             ssid: saved.as_ref().unwrap().0.clone(),
@@ -936,6 +941,66 @@ async fn http_worker(stack: Stack<'static>, wifi_list: &'static SharedWifiList, 
         Timer::after(Duration::from_millis(200)).await;
         socket.close();
         Timer::after(Duration::from_millis(200)).await;
+    }
+}
+
+/// Longest pause between station reconnect attempts (backoff 1 s, 2 s, 4 s, ...).
+const STA_MAX_BACKOFF_SECS: u64 = 60;
+/// How often the wait for a disconnect starts over: covers a disconnect
+/// that lands before the wait subscribes to the WiFi events.
+const STA_RECHECK: Duration = Duration::from_secs(10);
+
+/// Keeps the station connected after the boot auto-connect: waits for the
+/// AP to drop it, logs why, and reconnects with backoff, forever. The state
+/// goes `Connecting` while it is off and back to `Connected`.
+#[embassy_executor::task]
+async fn sta_watch_task(
+    controller: &'static mut WifiController<'static>,
+    ssid: heapless::String<MAX_SSID>,
+    connect_timeout_secs: u32,
+) {
+    loop {
+        // Wait for a disconnect; re-check now and then (see STA_RECHECK).
+        loop {
+            match with_timeout(STA_RECHECK, controller.wait_for_disconnect_async()).await {
+                Ok(Ok(info)) => {
+                    esp_println::println!(
+                        "WiFi: disconnected from `{ssid}`: {:?} (RSSI {} dBm)",
+                        info.reason,
+                        info.rssi
+                    );
+                    break;
+                }
+                // Already disconnected (the event came before the wait).
+                Ok(Err(_)) => break,
+                // Still connected.
+                Err(_) => {}
+            }
+        }
+
+        set_state(ConnectionState::Connecting { ssid: ssid.clone() }).await;
+        let mut backoff = 1;
+        loop {
+            match with_timeout(
+                Duration::from_secs(connect_timeout_secs as u64),
+                controller.connect_async(),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    esp_println::println!("WiFi: reconnected to `{ssid}`");
+                    break;
+                }
+                other => {
+                    esp_println::println!(
+                        "WiFi: reconnect to `{ssid}` failed: {other:?}; retry in {backoff} s"
+                    );
+                    Timer::after(Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(STA_MAX_BACKOFF_SECS);
+                }
+            }
+        }
+        set_state(ConnectionState::Connected { ssid: ssid.clone() }).await;
     }
 }
 
