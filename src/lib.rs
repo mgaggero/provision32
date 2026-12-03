@@ -34,7 +34,10 @@
 extern crate alloc;
 
 use {
-    core::net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    core::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        sync::atomic::{AtomicI32, Ordering},
+    },
     embassy_executor::Spawner,
     embassy_net::{
         tcp::TcpSocket, udp::PacketMetadata, Config as NetConfig, IpListenEndpoint, Ipv4Cidr,
@@ -392,6 +395,18 @@ async fn set_state(s: ConnectionState) {
 /// ```
 pub async fn connection_state() -> ConnectionState {
     STATE.lock().await.clone()
+}
+
+/// Signal strength of the station's link to the AP, dBm (e.g. `-67`).
+///
+/// Sampled every 10 s while connected in STA mode, so it is at most that
+/// old. `None` while disconnected, in provisioning (AP) mode, or before the
+/// first sample.
+pub fn rssi() -> Option<i8> {
+    match STA_RSSI.load(Ordering::Relaxed) {
+        RSSI_UNKNOWN => None,
+        dbm => i8::try_from(dbm).ok(),
+    }
 }
 
 /// Bring up the full provisioning stack (AP + DHCP + DNS + HTTP) and run it,
@@ -949,6 +964,9 @@ const STA_MAX_BACKOFF_SECS: u64 = 60;
 /// How often the wait for a disconnect starts over: covers a disconnect
 /// that lands before the wait subscribes to the WiFi events.
 const STA_RECHECK: Duration = Duration::from_secs(10);
+/// The station RSSI for [`rssi`], dBm; [`RSSI_UNKNOWN`] while not connected.
+static STA_RSSI: AtomicI32 = AtomicI32::new(RSSI_UNKNOWN);
+const RSSI_UNKNOWN: i32 = i32::MIN;
 
 /// Keeps the station connected after the boot auto-connect: waits for the
 /// AP to drop it, logs why, and reconnects with backoff, forever. The state
@@ -960,6 +978,7 @@ async fn sta_watch_task(
     connect_timeout_secs: u32,
 ) {
     loop {
+        sample_rssi(controller);
         // Wait for a disconnect; re-check now and then (see STA_RECHECK).
         loop {
             match with_timeout(STA_RECHECK, controller.wait_for_disconnect_async()).await {
@@ -974,9 +993,10 @@ async fn sta_watch_task(
                 // Already disconnected (the event came before the wait).
                 Ok(Err(_)) => break,
                 // Still connected.
-                Err(_) => {}
+                Err(_) => sample_rssi(controller),
             }
         }
+        STA_RSSI.store(RSSI_UNKNOWN, Ordering::Relaxed);
 
         set_state(ConnectionState::Connecting { ssid: ssid.clone() }).await;
         let mut backoff = 1;
@@ -1002,6 +1022,12 @@ async fn sta_watch_task(
         }
         set_state(ConnectionState::Connected { ssid: ssid.clone() }).await;
     }
+}
+
+/// Stores the current station RSSI for [`rssi`] (unknown if it cannot be read).
+fn sample_rssi(controller: &WifiController<'_>) {
+    let dbm = controller.rssi().unwrap_or(RSSI_UNKNOWN);
+    STA_RSSI.store(dbm, Ordering::Relaxed);
 }
 
 /// Background task: scans WiFi, then verifies submitted credentials and
